@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Song metronome</title>
+<style>
+  :root { color-scheme: light dark; --bg:#eef1f6; --fg:#172033; --hit:#2457d6; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#161c2b; --fg:#e8ecf5; --hit:#7ea6ff; } }
+  body { font: 16px system-ui, sans-serif; background: var(--bg); color: var(--fg); max-width: 26rem; margin: 2rem auto; padding: 0 1rem; }
+  label { display: block; margin: 1rem 0; }
+  input[type=range] { width: 100%; }
+  input[type=number] { width: 6rem; }
+  input, button { font: inherit; }
+  button { padding: .4rem .8rem; }
+  #dots { display: flex; gap: .6rem; margin: 1.5rem 0; }
+  #dots i { flex: 1; height: 3rem; border: 2px solid var(--hit); border-radius: .4rem; }
+  #dots i.on { background: var(--hit); }
+</style>
+</head>
+<body>
+<h1>Song metronome</h1>
+<label>Song <input id="file" type="file" accept="audio/*"></label>
+<button id="play" disabled>Play</button>
+<span id="time">Choose a song to start</span>
+<input id="seek" type="range" min="0" max="0" step="0.01" value="0" aria-label="Song position">
+<div id="dots"><i></i><i></i><i></i><i></i></div>
+<label>BPM <input id="bpm" type="number" min="20" max="400" step="0.01" value="120">
+  <button id="tap">Tap tempo</button></label>
+<label>First beat (seconds) <input id="offset" type="number" step="0.01" value="0">
+  <button id="here">Set to now</button></label>
+<label>Song volume <input id="songVol" type="range" min="0" max="1" step="0.01" value="0.8"></label>
+<label>Click volume <input id="clickVol" type="range" min="0" max="1" step="0.01" value="0.6"></label>
+
+<script>
+const $ = id => document.getElementById(id);
+const ctx = new AudioContext();
+const song = ctx.createGain(), click = ctx.createGain();
+song.connect(ctx.destination);
+click.connect(ctx.destination);
+
+let buffer, source, playing = false, from = 0, startAt = 0, next = 0, queued = [];
+
+const period = () => 60 / Math.min(400, Math.max(20, +$('bpm').value || 120));
+const offset = () => +$('offset').value || 0;
+const pos = () => playing ? from + Math.max(0, ctx.currentTime - startAt) : from;
+const resync = t => next = Math.ceil((t - offset()) / period() - 1e-6);
+const volumes = () => { song.gain.value = $('songVol').value; click.gain.value = $('clickVol').value; };
+$('songVol').oninput = $('clickVol').oninput = volumes;
+volumes();
+
+function play() {
+  if (!buffer) return;
+  ctx.resume();
+  if (from >= buffer.duration) from = 0;
+  source = ctx.createBufferSource();
+  source.buffer = buffer;
+  source.connect(song);
+  source.onended = () => { stop(); from = 0; };
+  startAt = ctx.currentTime + 0.05;
+  source.start(startAt, from);
+  resync(from);
+  playing = true;
+  $('play').textContent = 'Pause';
+}
+
+function stop() {
+  if (!playing) return;
+  from = Math.min(pos(), buffer.duration);
+  playing = false;
+  source.onended = null;
+  source.stop();
+  queued.forEach(q => q.osc.stop());
+  queued = [];
+  $('play').textContent = 'Play';
+}
+
+function beep(when, beat) {
+  const osc = ctx.createOscillator(), env = ctx.createGain();
+  const accent = beat === 0;
+  osc.frequency.value = accent ? 1600 : 1000;
+  env.gain.setValueAtTime(1, when);
+  env.gain.exponentialRampToValueAtTime(0.001, when + 0.05);
+  osc.connect(env).connect(click);
+  osc.start(when);
+  osc.stop(when + 0.06);
+  queued.push({ osc, when, beat });
+}
+
+// Queue clicks slightly ahead on the audio clock so they don't drift
+setInterval(() => {
+  if (!playing) return;
+  while (true) {
+    const t = offset() + next * period();
+    const when = startAt + t - from;
+    if (t >= buffer.duration || when > ctx.currentTime + 0.1) break;
+    if (when >= ctx.currentTime - 0.01) beep(when, ((next % 4) + 4) % 4);
+    next++;
+  }
+  queued = queued.filter(q => q.when > ctx.currentTime - 0.1);
+}, 25);
+
+function draw() {
+  const now = ctx.currentTime;
+  const lit = queued.find(q => now >= q.when && now < q.when + 0.1);
+  [...$('dots').children].forEach((d, i) => d.className = lit && lit.beat === i ? 'on' : '');
+  if (buffer) {
+    $('seek').value = pos();
+    $('time').textContent = `${pos().toFixed(2)} / ${buffer.duration.toFixed(2)} s`;
+  }
+  requestAnimationFrame(draw);
+}
+draw();
+
+$('file').onchange = async e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  stop();
+  buffer = null;
+  from = 0;
+  $('play').disabled = true;
+  $('time').textContent = 'Loading…';
+  try {
+    buffer = await ctx.decodeAudioData(await file.arrayBuffer());
+    $('seek').max = buffer.duration;
+    $('play').disabled = false;
+  } catch {
+    $('time').textContent = "Couldn't read that file. Try an MP3, WAV or OGG.";
+  }
+};
+
+$('play').onclick = () => playing ? stop() : play();
+$('seek').oninput = e => {
+  const was = playing, t = +e.target.value;
+  stop();
+  from = t;
+  if (was) play();
+};
+$('bpm').oninput = $('offset').oninput = () => resync(pos() + 0.1);
+$('here').onclick = () => { $('offset').value = pos().toFixed(2); resync(pos() + 0.1); };
+
+let taps = [];
+$('tap').onclick = () => {
+  const now = performance.now();
+  if (now - taps.at(-1) > 2000) taps = [];
+  taps.push(now);
+  taps = taps.slice(-8);
+  if (taps.length > 1) {
+    $('bpm').value = (60000 * (taps.length - 1) / (now - taps[0])).toFixed(1);
+    resync(pos() + 0.1);
+  }
+};
+</script>
+</body>
+</html>
